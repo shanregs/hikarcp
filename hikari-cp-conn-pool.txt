@@ -1,0 +1,1042 @@
+
+i have sprinbgboot project with grpc client - it receoveds messages  and there  it is single threaded. all actions to mysql db and other rest api calls it is making all in single thread. I need to configure hikari cp in this project as the default connection pool of 10 is not wise. i can have 2 max and 1 min. suggest the proer design decision for this project in terms of connection pool with retry mechanism along with exponential backs off with timeout happens in DB - provide sample applicaiton.yml for retry and hikari cp
+
+5:39 PM
+HikariCP Configuration for Single-Threaded gRPC Client
+Given your single-threaded gRPC client design, here's the proper configuration strategy:
+
+Key Design Considerations
+Single-Threaded Nature: Since your gRPC client processes messages sequentially in one thread, you'll never have concurrent database access. A large connection pool would be wasteful.
+
+Recommended Configuration:
+
+Maximum Pool Size: 2 (one active connection + one spare for failover)
+Minimum Idle: 1 (keeps one connection ready)
+Connection Timeout: Short timeout since you won't have contention
+Retry Mechanism: Essential for handling transient DB failures
+Complete application.yml Configuration
+yaml
+spring:
+  application:
+    name: grpc-client-service
+  
+  datasource:
+    driver-class-name: com.mysql.cj.jdbc.Driver
+    url: jdbc:mysql://localhost:3306/your_database?useSSL=false&serverTimezone=UTC&allowPublicKeyRetrieval=true
+    username: ${DB_USERNAME:root}
+    password: ${DB_PASSWORD:password}
+    
+    hikari:
+      # Pool sizing for single-threaded access
+      minimum-idle: 1
+      maximum-pool-size: 2
+      
+      # Connection management
+      connection-timeout: 10000  # 10 seconds (short since no contention)
+      idle-timeout: 300000       # 5 minutes
+      max-lifetime: 1800000      # 30 minutes
+      
+      # Validation
+      connection-test-query: SELECT 1
+      validation-timeout: 5000   # 5 seconds
+      
+      # Leak detection (helpful for debugging)
+      leak-detection-threshold: 60000  # 60 seconds
+      
+      # Pool name for monitoring
+      pool-name: GrpcClientHikariPool
+      
+      # Performance tuning
+      auto-commit: true
+      isolation-internal-queries: READ_COMMITTED
+      
+      # Additional MySQL optimizations
+      data-source-properties:
+        cachePrepStmts: true
+        prepStmtCacheSize: 250
+        prepStmtCacheSqlLimit: 2048
+        useServerPrepStmts: true
+        useLocalSessionState: true
+        rewriteBatchedStatements: true
+        cacheResultSetMetadata: true
+        cacheServerConfiguration: true
+        elideSetAutoCommits: true
+        maintainTimeStats: false
+
+  jpa:
+    hibernate:
+      ddl-auto: validate
+    show-sql: false
+    properties:
+      hibernate:
+        dialect: org.hibernate.dialect.MySQLDialect
+        format_sql: true
+        jdbc:
+          batch_size: 20
+          fetch_size: 50
+        order_inserts: true
+        order_updates: true
+
+# Retry configuration using Resilience4j
+resilience4j:
+  retry:
+    configs:
+      default:
+        max-attempts: 3
+        wait-duration: 1000ms  # Initial wait
+        enable-exponential-backoff: true
+        exponential-backoff-multiplier: 2
+        retry-exceptions:
+          - java.sql.SQLTransientException
+          - java.sql.SQLRecoverableException
+          - org.springframework.dao.TransientDataAccessException
+          - org.springframework.dao.RecoverableDataAccessException
+          - com.mysql.cj.jdbc.exceptions.CommunicationsException
+        ignore-exceptions:
+          - java.sql.SQLNonTransientException
+          - org.springframework.dao.DataIntegrityViolationException
+    
+    instances:
+      databaseOperations:
+        base-config: default
+        max-attempts: 4
+        wait-duration: 500ms
+        exponential-backoff-multiplier: 2.5
+      
+      criticalOperations:
+        base-config: default
+        max-attempts: 5
+        wait-duration: 2000ms
+        exponential-backoff-multiplier: 3
+
+  circuitbreaker:
+    configs:
+      default:
+        register-health-indicator: true
+        sliding-window-size: 10
+        minimum-number-of-calls: 5
+        permitted-number-of-calls-in-half-open-state: 3
+        automatic-transition-from-open-to-half-open-enabled: true
+        wait-duration-in-open-state: 30s
+        failure-rate-threshold: 50
+        slow-call-duration-threshold: 5s
+        slow-call-rate-threshold: 50
+    
+    instances:
+      databaseCircuitBreaker:
+        base-config: default
+        sliding-window-size: 20
+        failure-rate-threshold: 60
+
+  timelimiter:
+    configs:
+      default:
+        timeout-duration: 10s
+        cancel-running-future: true
+    
+    instances:
+      databaseTimeout:
+        timeout-duration: 15s
+
+# Logging
+logging:
+  level:
+    com.zaxxer.hikari: DEBUG
+    io.github.resilience4j: DEBUG
+    org.springframework.jdbc: DEBUG
+    org.hibernate.SQL: DEBUG
+    org.hibernate.type.descriptor.sql.BasicBinder: TRACE
+
+# Management endpoints for monitoring
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,metrics,hikaricp
+  endpoint:
+    health:
+      show-details: always
+  metrics:
+    export:
+      simple:
+        enabled: true
+Implementation Classes
+1. Database Service with Retry
+java
+package com.example.grpcclient.service;
+
+import io.github.resilience4j.circuitbreaker.annotation.CircuitBreaker;
+import io.github.resilience4j.retry.annotation.Retry;
+import io.github.resilience4j.timelimiter.annotation.TimeLimiter;
+import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+
+import java.util.concurrent.CompletableFuture;
+
+@Slf4j
+@Service
+@RequiredArgsConstructor
+public class DatabaseService {
+
+    private final YourRepository repository;
+
+    @Retry(name = "databaseOperations", fallbackMethod = "saveFallback")
+    @CircuitBreaker(name = "databaseCircuitBreaker")
+    @TimeLimiter(name = "databaseTimeout")
+    @Transactional
+    public CompletableFuture<YourEntity> saveWithRetry(YourEntity entity) {
+        return CompletableFuture.supplyAsync(() -> {
+            log.info("Attempting to save entity: {}", entity.getId());
+            try {
+                YourEntity saved = repository.save(entity);
+                log.info("Successfully saved entity: {}", saved.getId());
+                return saved;
+            } catch (Exception e) {
+                log.error("Error saving entity: {}", entity.getId(), e);
+                throw e;
+            }
+        });
+    }
+
+    @Retry(name = "criticalOperations", fallbackMethod = "queryFallback")
+    @CircuitBreaker(name = "databaseCircuitBreaker")
+    @Transactional(readOnly = true)
+    public YourEntity findByIdWithRetry(Long id) {
+        log.info("Attempting to find entity: {}", id);
+        try {
+            return repository.findById(id)
+                    .orElseThrow(() -> new EntityNotFoundException("Entity not found: " + id));
+        } catch (Exception e) {
+            log.error("Error finding entity: {}", id, e);
+            throw e;
+        }
+    }
+
+    // Fallback methods
+    private CompletableFuture<YourEntity> saveFallback(YourEntity entity, Exception e) {
+        log.error("All retry attempts failed for saving entity: {}. Error: {}", 
+                  entity.getId(), e.getMessage());
+        return CompletableFuture.failedFuture(
+            new DatabaseOperationException("Failed to save entity after retries", e)
+        );
+    }
+
+    private YourEntity queryFallback(Long id, Exception e) {
+        log.error("All retry attempts failed for finding entity: {}. Error: {}", 
+                  id, e.getMessage());
+        throw new DatabaseOperationException("Failed to find entity after retries", e);
+    }
+}
+2. gRPC Message Handler
+java
+package com.example.grpcclient.grpc;
+
+import com.example.grpcclient.service.DatabaseService;
+import io.grpc.stub.StreamObserver;
+import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
+import net.devh.boot.grpc.server.service.GrpcService;
+
+@Slf4j
+@GrpcService
+@RequiredArgsConstructor
+public class MessageHandler extends YourServiceGrpc.YourServiceImplBase {
+
+    private final DatabaseService databaseService;
+    private final RestClientService restClientService;
+
+    @Override
+    public void processMessage(MessageRequest request, 
+                               StreamObserver<MessageResponse> responseObserver) {
+        try {
+            log.info("Received gRPC message: {}", request.getId());
+            
+            // Single-threaded processing
+            // 1. Database operation with retry
+            YourEntity entity = convertToEntity(request);
+            databaseService.saveWithRetry(entity)
+                .thenAccept(saved -> {
+                    log.info("Entity saved successfully: {}", saved.getId());
+                    
+                    // 2. REST API call (also should have retry)
+                    restClientService.notifyExternalSystem(saved);
+                })
+                .exceptionally(ex -> {
+                    log.error("Error processing message: {}", request.getId(), ex);
+                    return null;
+                });
+            
+            MessageResponse response = MessageResponse.newBuilder()
+                .setStatus("PROCESSING")
+                .build();
+            
+            responseObserver.onNext(response);
+            responseObserver.onCompleted();
+            
+        } catch (Exception e) {
+            log.error("Unexpected error processing message: {}", request.getId(), e);
+            responseObserver.onError(e);
+        }
+    }
+    
+    private YourEntity convertToEntity(MessageRequest request) {
+        // Conversion logic
+        return YourEntity.builder()
+            .id(request.getId())
+            .data(request.getData())
+            .build();
+    }
+}
+3. HikariCP Configuration Bean (Optional - for programmatic config)
+java
+package com.example.grpcclient.config;
+
+import com.zaxxer.hikari.HikariConfig;
+import com.zaxxer.hikari.HikariDataSource;
+import org.springframework.boot.context.properties.ConfigurationProperties;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+
+import javax.sql.DataSource;
+
+@Configuration
+public class DatabaseConfig {
+
+    @Bean
+    @ConfigurationProperties("spring.datasource.hikari")
+    public HikariConfig hikariConfig() {
+        HikariConfig config = new HikariConfig();
+        config.setPoolName("GrpcClientHikariPool");
+        return config;
+    }
+
+    @Bean
+    public DataSource dataSource(HikariConfig hikariConfig) {
+        return new HikariDataSource(hikariConfig);
+    }
+}
+4. Custom Exception
+java
+package com.example.grpcclient.exception;
+
+public class DatabaseOperationException extends RuntimeException {
+    public DatabaseOperationException(String message, Throwable cause) {
+        super(message, cause);
+    }
+}
+5. Health Check Endpoint
+java
+package com.example.grpcclient.health;
+
+import com.zaxxer.hikari.HikariDataSource;
+import lombok.RequiredArgsConstructor;
+import org.springframework.boot.actuate.health.Health;
+import org.springframework.boot.actuate.health.HealthIndicator;
+import org.springframework.stereotype.Component;
+
+import javax.sql.DataSource;
+
+@Component
+@RequiredArgsConstructor
+public class HikariHealthIndicator implements HealthIndicator {
+
+    private final DataSource dataSource;
+
+    @Override
+    public Health health() {
+        try {
+            HikariDataSource hikariDataSource = (HikariDataSource) dataSource;
+            int activeConnections = hikariDataSource.getHikariPoolMXBean().getActiveConnections();
+            int idleConnections = hikariDataSource.getHikariPoolMXBean().getIdleConnections();
+            int totalConnections = hikariDataSource.getHikariPoolMXBean().getTotalConnections();
+            
+            return Health.up()
+                    .withDetail("active", activeConnections)
+                    .withDetail("idle", idleConnections)
+                    .withDetail("total", totalConnections)
+                    .withDetail("max", hikariDataSource.getMaximumPoolSize())
+                    .build();
+        } catch (Exception e) {
+            return Health.down()
+                    .withDetail("error", e.getMessage())
+                    .build();
+        }
+    }
+}
+Maven Dependencies
+xml
+<dependencies>
+    <!-- Spring Boot Starter -->
+    <dependency>
+        <groupId>org.springframework.boot</groupId>
+        <artifactId>spring-boot-starter-data-jpa</artifactId>
+    </dependency>
+    
+    <!-- HikariCP (included in spring-boot-starter-data-jpa) -->
+    <dependency>
+        <groupId>com.zaxxer</groupId>
+        <artifactId>HikariCP</artifactId>
+    </dependency>
+    
+    <!-- MySQL Driver -->
+    <dependency>
+        <groupId>com.mysql</groupId>
+        <artifactId>mysql-connector-j</artifactId>
+        <scope>runtime</scope>
+    </dependency>
+    
+    <!-- Resilience4j -->
+    <dependency>
+        <groupId>io.github.resilience4j</groupId>
+        <artifactId>resilience4j-spring-boot3</artifactId>
+        <version>2.1.0</version>
+    </dependency>
+    
+    <dependency>
+        <groupId>org.springframework.boot</groupId>
+        <artifactId>spring-boot-starter-aop</artifactId>
+    </dependency>
+    
+    <!-- gRPC -->
+    <dependency>
+        <groupId>net.devh</groupId>
+        <artifactId>grpc-server-spring-boot-starter</artifactId>
+        <version>2.15.0.RELEASE</version>
+    </dependency>
+    
+    <!-- Actuator for monitoring -->
+    <dependency>
+        <groupId>org.springframework.boot</groupId>
+        <artifactId>spring-boot-starter-actuator</artifactId>
+    </dependency>
+</dependencies>
+Why This Configuration Works
+Pool Size = 2: Since you're single-threaded, you'll never use more than 1 connection simultaneously. The second connection serves as a hot spare.
+Minimum Idle = 1: Keeps one connection always ready, reducing latency on DB operations.
+Short Connection Timeout: No thread contention means connections are immediately available.
+Exponential Backoff: Handles transient MySQL issues gracefully with increasing wait times.
+Circuit Breaker: Prevents cascading failures if MySQL becomes unavailable.
+This design is optimal for your single-threaded gRPC client architecture!
+
+i saw sometime 3 in waiting state , as DB connetimeouts happened during that time period. how to handle the timeouts with retry , so that we dont make waiting for more conenctions
+
+5:42 PM
+Handling DB Connection Timeouts with Smart Retry Strategy
+The issue you're experiencing is connection pool exhaustion during timeouts. When DB operations timeout, connections are held until the timeout completes, causing new requests to wait. Here's the comprehensive solution:
+
+Problem Analysis
+Thread waiting for connection → Timeout (10s) → Connection still held → Pool exhausted → More waiting
+With your single-threaded gRPC client, if a DB operation times out, that thread is blocked waiting, and the connection is held until the timeout completes or retry exhausts.
+
+Enhanced application.yml with Aggressive Timeout Handling
+yaml
+spring:
+  application:
+    name: grpc-client-service
+  
+  datasource:
+    driver-class-name: com.mysql.cj.jdbc.Driver
+    url: jdbc:mysql://localhost:3306/your_database?useSSL=false&serverTimezone=Asia/Kolkata&allowPublicKeyRetrieval=true&connectTimeout=3000&socketTimeout=5000
+    username: ${DB_USERNAME:root}
+    password: ${DB_PASSWORD:password}
+    
+    hikari:
+      # Optimized pool sizing
+      minimum-idle: 1
+      maximum-pool-size: 2
+      
+      # CRITICAL: Aggressive connection timeout to fail fast
+      connection-timeout: 3000      # 3 seconds - fail fast if no connection available
+      validation-timeout: 2000      # 2 seconds - quick validation
+      
+      # Lifecycle management
+      idle-timeout: 180000          # 3 minutes (reduced from 5)
+      max-lifetime: 900000          # 15 minutes (reduced from 30)
+      keepalive-time: 30000         # 30 seconds - keep connections alive
+      
+      # Validation to detect dead connections early
+      connection-test-query: SELECT 1
+      
+      # Leak detection - aggressively detect stuck connections
+      leak-detection-threshold: 15000  # 15 seconds (reduced from 60)
+      
+      # Initialize pool immediately
+      initialization-fail-timeout: 5000  # 5 seconds
+      
+      pool-name: GrpcClientHikariPool
+      auto-commit: true
+      
+      # MySQL-specific optimizations
+      data-source-properties:
+        cachePrepStmts: true
+        prepStmtCacheSize: 250
+        prepStmtCacheSqlLimit: 2048
+        useServerPrepStmts: true
+        useLocalSessionState: true
+        rewriteBatchedStatements: true
+        cacheResultSetMetadata: true
+        cacheServerConfiguration: true
+        elideSetAutoCommits: true
+        maintainTimeStats: false
+        # Network timeouts at MySQL driver level
+        connectTimeout: 3000          # 3 seconds
+        socketTimeout: 5000           # 5 seconds
+        
+  jpa:
+    properties:
+      hibernate:
+        dialect: org.hibernate.dialect.MySQLDialect
+        # Query timeout at Hibernate level
+        query.timeout: 5000           # 5 seconds
+        jdbc:
+          batch_size: 20
+          fetch_size: 50
+        order_inserts: true
+        order_updates: true
+      # JPA query hints for timeout
+      javax.persistence.query.timeout: 5000  # 5 seconds
+
+# Enhanced Resilience4j with fast-fail strategy
+resilience4j:
+  retry:
+    configs:
+      default:
+        max-attempts: 3
+        wait-duration: 500ms          # Reduced initial wait
+        enable-exponential-backoff: true
+        exponential-backoff-multiplier: 2
+        # Fail fast exceptions - don't retry these
+        ignore-exceptions:
+          - java.sql.SQLNonTransientException
+          - org.springframework.dao.DataIntegrityViolationException
+          - org.springframework.dao.DuplicateKeyException
+          - java.sql.SQLTimeoutException  # Don't retry on timeout - might indicate bigger issue
+        # Retry only on transient failures
+        retry-exceptions:
+          - java.sql.SQLTransientConnectionException
+          - java.sql.SQLRecoverableException
+          - org.springframework.dao.TransientDataAccessException
+          - org.springframework.dao.RecoverableDataAccessException
+          - com.mysql.cj.jdbc.exceptions.CommunicationsException
+          - org.springframework.dao.QueryTimeoutException
+    
+    instances:
+      databaseOperations:
+        base-config: default
+        max-attempts: 2               # Reduced attempts for faster failure
+        wait-duration: 300ms
+        exponential-backoff-multiplier: 2
+      
+      criticalOperations:
+        base-config: default
+        max-attempts: 3
+        wait-duration: 1000ms
+        exponential-backoff-multiplier: 2
+
+  # Circuit breaker to stop hitting DB when it's down
+  circuitbreaker:
+    configs:
+      default:
+        register-health-indicator: true
+        sliding-window-type: COUNT_BASED
+        sliding-window-size: 10
+        minimum-number-of-calls: 3    # Open circuit after 3 failures
+        permitted-number-of-calls-in-half-open-state: 2
+        automatic-transition-from-open-to-half-open-enabled: true
+        wait-duration-in-open-state: 10s  # Quick recovery check
+        failure-rate-threshold: 50
+        slow-call-duration-threshold: 3s  # Consider calls > 3s as slow
+        slow-call-rate-threshold: 50
+        record-exceptions:
+          - java.sql.SQLException
+          - org.springframework.dao.DataAccessException
+        ignore-exceptions:
+          - org.springframework.dao.DataIntegrityViolationException
+    
+    instances:
+      databaseCircuitBreaker:
+        base-config: default
+        sliding-window-size: 20
+        failure-rate-threshold: 60
+        wait-duration-in-open-state: 15s
+
+  # Aggressive timeout to prevent thread blocking
+  timelimiter:
+    configs:
+      default:
+        timeout-duration: 8s          # Total operation timeout
+        cancel-running-future: true   # Cancel on timeout
+    
+    instances:
+      databaseTimeout:
+        timeout-duration: 6s          # Shorter for DB operations
+        cancel-running-future: true
+
+  # Bulkhead to limit concurrent DB calls (even though single-threaded)
+  bulkhead:
+    configs:
+      default:
+        max-concurrent-calls: 1       # Enforce single-threaded behavior
+        max-wait-duration: 0          # Don't wait, fail immediately
+    
+    instances:
+      databaseBulkhead:
+        max-concurrent-calls: 1
+
+# Logging for debugging
+logging:
+  level:
+    com.zaxxer.hikari: DEBUG
+    com.zaxxer.hikari.pool.HikariPool: DEBUG
+    io.github.resilience4j: DEBUG
+    org.springframework.jdbc: DEBUG
+    org.springframework.transaction: DEBUG
+    com.mysql.cj.jdbc: WARN
+    com.example.grpcclient: DEBUG
+
+# Enhanced monitoring
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,metrics,hikaricp,circuitbreakers,retries
+  endpoint:
+    health:
+      show-details: always
+  metrics:
+    export:
+      simple:
+        enabled: true
+    distribution:
+      percentiles-histogram:
+        http.server.requests: true
+Enhanced Database Service with Timeout Handling
+java
+package com.example.grpcclient.service;
+
+import io.github.resilience4j.bulkhead.annotation.Bulkhead;
+import io.github.resilience4j.circuitbreaker.annotation.CircuitBreaker;
+import io.github.resilience4j.retry.annotation.Retry;
+import io.github.resilience4j.timelimiter.annotation.TimeLimiter;
+import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.dao.QueryTimeoutException;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Isolation;
+import org.springframework.transaction.annotation.Transactional;
+
+import javax.persistence.EntityManager;
+import javax.persistence.PersistenceContext;
+import javax.persistence.Query;
+import java.sql.SQLException;
+import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
+
+@Slf4j
+@Service
+@RequiredArgsConstructor
+public class DatabaseService {
+
+    private final YourRepository repository;
+    
+    @PersistenceContext
+    private EntityManager entityManager;
+
+    /**
+     * Save with aggressive timeout and retry handling
+     */
+    @Retry(name = "databaseOperations", fallbackMethod = "saveFallback")
+    @CircuitBreaker(name = "databaseCircuitBreaker", fallbackMethod = "saveFallback")
+    @TimeLimiter(name = "databaseTimeout")
+    @Bulkhead(name = "databaseBulkhead")
+    @Transactional(timeout = 5, isolation = Isolation.READ_COMMITTED)
+    public CompletableFuture<YourEntity> saveWithRetry(YourEntity entity) {
+        return CompletableFuture.supplyAsync(() -> {
+            long startTime = System.currentTimeMillis();
+            log.info("Attempting to save entity: {}", entity.getId());
+            
+            try {
+                YourEntity saved = repository.save(entity);
+                long duration = System.currentTimeMillis() - startTime;
+                log.info("Successfully saved entity: {} in {}ms", saved.getId(), duration);
+                
+                if (duration > 3000) {
+                    log.warn("Slow DB operation detected: {}ms for entity: {}", duration, saved.getId());
+                }
+                
+                return saved;
+                
+            } catch (QueryTimeoutException e) {
+                long duration = System.currentTimeMillis() - startTime;
+                log.error("Query timeout after {}ms for entity: {}", duration, entity.getId(), e);
+                throw new DatabaseTimeoutException("DB operation timed out", e);
+                
+            } catch (Exception e) {
+                long duration = System.currentTimeMillis() - startTime;
+                log.error("Error saving entity: {} after {}ms", entity.getId(), duration, e);
+                
+                // Check if it's a connection timeout
+                if (isConnectionTimeout(e)) {
+                    throw new DatabaseConnectionException("Connection timeout", e);
+                }
+                throw e;
+            }
+        });
+    }
+
+    /**
+     * Query with timeout handling
+     */
+    @Retry(name = "databaseOperations", fallbackMethod = "queryFallback")
+    @CircuitBreaker(name = "databaseCircuitBreaker", fallbackMethod = "queryFallback")
+    @Bulkhead(name = "databaseBulkhead")
+    @Transactional(readOnly = true, timeout = 3)
+    public Optional<YourEntity> findByIdWithRetry(Long id) {
+        long startTime = System.currentTimeMillis();
+        log.info("Attempting to find entity: {}", id);
+        
+        try {
+            Optional<YourEntity> result = repository.findById(id);
+            long duration = System.currentTimeMillis() - startTime;
+            log.info("Query completed in {}ms for entity: {}", duration, id);
+            
+            return result;
+            
+        } catch (QueryTimeoutException e) {
+            long duration = System.currentTimeMillis() - startTime;
+            log.error("Query timeout after {}ms for entity: {}", duration, id, e);
+            throw new DatabaseTimeoutException("Query timed out", e);
+            
+        } catch (Exception e) {
+            long duration = System.currentTimeMillis() - startTime;
+            log.error("Error finding entity: {} after {}ms", id, duration, e);
+            
+            if (isConnectionTimeout(e)) {
+                throw new DatabaseConnectionException("Connection timeout", e);
+            }
+            throw e;
+        }
+    }
+
+    /**
+     * Execute native query with explicit timeout
+     */
+    @Transactional(readOnly = true, timeout = 3)
+    public <T> T executeWithTimeout(String sql, Class<T> resultClass, int timeoutSeconds) {
+        Query query = entityManager.createNativeQuery(sql, resultClass);
+        query.setHint("javax.persistence.query.timeout", timeoutSeconds * 1000);
+        
+        try {
+            return (T) query.getSingleResult();
+        } catch (Exception e) {
+            log.error("Native query failed: {}", sql, e);
+            throw e;
+        }
+    }
+
+    // Fallback methods
+    private CompletableFuture<YourEntity> saveFallback(YourEntity entity, Exception e) {
+        log.error("Save operation failed after all retries for entity: {}. Error: {}", 
+                  entity.getId(), e.getMessage());
+        
+        if (e instanceof DatabaseTimeoutException) {
+            log.error("Database timeout - consider checking DB health");
+        } else if (e instanceof DatabaseConnectionException) {
+            log.error("Connection pool exhausted - check connection configuration");
+        }
+        
+        return CompletableFuture.failedFuture(
+            new DatabaseOperationException("Failed to save entity after retries", e)
+        );
+    }
+
+    private Optional<YourEntity> queryFallback(Long id, Exception e) {
+        log.error("Query operation failed after all retries for entity: {}. Error: {}", 
+                  id, e.getMessage());
+        
+        if (e instanceof DatabaseTimeoutException) {
+            log.error("Database timeout - returning empty result");
+            return Optional.empty();
+        }
+        
+        throw new DatabaseOperationException("Failed to find entity after retries", e);
+    }
+
+    /**
+     * Check if exception is related to connection timeout
+     */
+    private boolean isConnectionTimeout(Exception e) {
+        Throwable cause = e;
+        while (cause != null) {
+            if (cause instanceof SQLException) {
+                SQLException sqlEx = (SQLException) cause;
+                // MySQL timeout error codes
+                if (sqlEx.getErrorCode() == 0 && 
+                    (sqlEx.getMessage().contains("timeout") || 
+                     sqlEx.getMessage().contains("Timeout"))) {
+                    return true;
+                }
+            }
+            if (cause.getMessage() != null && 
+                (cause.getMessage().contains("timeout") ||
+                 cause.getMessage().contains("Connection is not available"))) {
+                return true;
+            }
+            cause = cause.getCause();
+        }
+        return false;
+    }
+}
+Custom Exceptions
+java
+package com.example.grpcclient.exception;
+
+public class DatabaseTimeoutException extends RuntimeException {
+    public DatabaseTimeoutException(String message, Throwable cause) {
+        super(message, cause);
+    }
+}
+
+public class DatabaseConnectionException extends RuntimeException {
+    public DatabaseConnectionException(String message, Throwable cause) {
+        super(message, cause);
+    }
+}
+
+public class DatabaseOperationException extends RuntimeException {
+    public DatabaseOperationException(String message, Throwable cause) {
+        super(message, cause);
+    }
+}
+Enhanced gRPC Handler with Async Processing
+java
+package com.example.grpcclient.grpc;
+
+import com.example.grpcclient.exception.DatabaseOperationException;
+import com.example.grpcclient.service.DatabaseService;
+import io.grpc.stub.StreamObserver;
+import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
+import net.devh.boot.grpc.server.service.GrpcService;
+
+import java.util.concurrent.*;
+
+@Slf4j
+@GrpcService
+@RequiredArgsConstructor
+public class MessageHandler extends YourServiceGrpc.YourServiceImplBase {
+
+    private final DatabaseService databaseService;
+    
+    // Thread pool for async processing (even though DB is single-threaded)
+    private final ExecutorService executor = Executors.newSingleThreadExecutor(r -> {
+        Thread thread = new Thread(r);
+        thread.setName("grpc-db-processor");
+        thread.setDaemon(true);
+        return thread;
+    });
+
+    @Override
+    public void processMessage(MessageRequest request, 
+                               StreamObserver<MessageResponse> responseObserver) {
+        long startTime = System.currentTimeMillis();
+        log.info("Received gRPC message: {}", request.getId());
+        
+        try {
+            YourEntity entity = convertToEntity(request);
+            
+            // Process asynchronously with timeout
+            CompletableFuture<YourEntity> saveFuture = databaseService.saveWithRetry(entity)
+                .orTimeout(10, TimeUnit.SECONDS)  // Overall timeout
+                .whenComplete((saved, error) -> {
+                    long duration = System.currentTimeMillis() - startTime;
+                    
+                    if (error != null) {
+                        log.error("Error processing message {} after {}ms: {}", 
+                                request.getId(), duration, error.getMessage());
+                        
+                        MessageResponse errorResponse = MessageResponse.newBuilder()
+                            .setStatus("FAILED")
+                            .setMessage(error.getMessage())
+                            .build();
+                        
+                        responseObserver.onNext(errorResponse);
+                        responseObserver.onCompleted();
+                    } else {
+                        log.info("Successfully processed message {} in {}ms", 
+                                request.getId(), duration);
+                        
+                        MessageResponse response = MessageResponse.newBuilder()
+                            .setStatus("SUCCESS")
+                            .setEntityId(saved.getId().toString())
+                            .build();
+                        
+                        responseObserver.onNext(response);
+                        responseObserver.onCompleted();
+                    }
+                });
+            
+        } catch (Exception e) {
+            log.error("Unexpected error processing message: {}", request.getId(), e);
+            
+            MessageResponse errorResponse = MessageResponse.newBuilder()
+                .setStatus("ERROR")
+                .setMessage("Internal error: " + e.getMessage())
+                .build();
+            
+            responseObserver.onNext(errorResponse);
+            responseObserver.onCompleted();
+        }
+    }
+    
+    private YourEntity convertToEntity(MessageRequest request) {
+        return YourEntity.builder()
+            .id(request.getId())
+            .data(request.getData())
+            .build();
+    }
+}
+Connection Pool Monitor
+java
+package com.example.grpcclient.monitor;
+
+import com.zaxxer.hikari.HikariDataSource;
+import com.zaxxer.hikari.HikariPoolMXBean;
+import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.scheduling.annotation.Scheduled;
+import org.springframework.stereotype.Component;
+
+import javax.sql.DataSource;
+
+@Slf4j
+@Component
+@RequiredArgsConstructor
+public class ConnectionPoolMonitor {
+
+    private final DataSource dataSource;
+
+    @Scheduled(fixedRate = 10000) // Every 10 seconds
+    public void monitorConnectionPool() {
+        if (dataSource instanceof HikariDataSource) {
+            HikariDataSource hikariDataSource = (HikariDataSource) dataSource;
+            HikariPoolMXBean poolMXBean = hikariDataSource.getHikariPoolMXBean();
+            
+            int active = poolMXBean.getActiveConnections();
+            int idle = poolMXBean.getIdleConnections();
+            int total = poolMXBean.getTotalConnections();
+            int waiting = poolMXBean.getThreadsAwaitingConnection();
+            
+            log.info("HikariCP Stats - Active: {}, Idle: {}, Total: {}, Waiting: {}", 
+                    active, idle, total, waiting);
+            
+            // Alert if connections are waiting
+            if (waiting > 0) {
+                log.warn("WARNING: {} threads waiting for connections! Possible timeout issue.", 
+                        waiting);
+            }
+            
+            // Alert if all connections are active for too long
+            if (active >= hikariDataSource.getMaximumPoolSize()) {
+                log.warn("WARNING: All connections are active! Pool might be exhausted.");
+            }
+        }
+    }
+}
+Circuit Breaker Event Listener
+java
+package com.example.grpcclient.listener;
+
+import io.github.resilience4j.circuitbreaker.CircuitBreaker;
+import io.github.resilience4j.circuitbreaker.CircuitBreakerRegistry;
+import io.github.resilience4j.core.registry.EntryAddedEvent;
+import io.github.resilience4j.core.registry.EntryRemovedEvent;
+import io.github.resilience4j.core.registry.EntryReplacedEvent;
+import io.github.resilience4j.core.registry.RegistryEventConsumer;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+
+@Slf4j
+@Configuration
+public class CircuitBreakerEventConfig {
+
+    @Bean
+    public RegistryEventConsumer<CircuitBreaker> circuitBreakerEventConsumer() {
+        return new RegistryEventConsumer<CircuitBreaker>() {
+            @Override
+            public void onEntryAddedEvent(EntryAddedEvent<CircuitBreaker> entryAddedEvent) {
+                CircuitBreaker circuitBreaker = entryAddedEvent.getAddedEntry();
+                
+                circuitBreaker.getEventPublisher()
+                    .onStateTransition(event -> 
+                        log.warn("CircuitBreaker {} state changed from {} to {}", 
+                                event.getCircuitBreakerName(),
+                                event.getStateTransition().getFromState(),
+                                event.getStateTransition().getToState()))
+                    .onError(event ->
+                        log.error("CircuitBreaker {} recorded error: {}", 
+                                event.getCircuitBreakerName(),
+                                event.getThrowable().getMessage()))
+                    .onSuccess(event ->
+                        log.debug("CircuitBreaker {} recorded success", 
+                                event.getCircuitBreakerName()));
+            }
+
+            @Override
+            public void onEntryRemovedEvent(EntryRemovedEvent<CircuitBreaker> entryRemoveEvent) {
+                // Not needed
+            }
+
+            @Override
+            public void onEntryReplacedEvent(EntryReplacedEvent<CircuitBreaker> entryReplacedEvent) {
+                // Not needed
+            }
+        };
+    }
+}
+Enable Scheduling
+java
+package com.example.grpcclient;
+
+import org.springframework.boot.SpringApplication;
+import org.springframework.boot.autoconfigure.SpringBootApplication;
+import org.springframework.scheduling.annotation.EnableScheduling;
+
+@SpringBootApplication
+@EnableScheduling
+public class GrpcClientApplication {
+    public static void main(String[] args) {
+        SpringApplication.run(GrpcClientApplication.class, args);
+    }
+}
+Key Improvements
+Aggressive Timeouts:
+Connection timeout: 3s (fail fast)
+Socket timeout: 5s (at driver level)
+Query timeout: 5s (at JPA level)
+Overall operation timeout: 6-8s (TimeLimiter)
+Fast Failure:
+Reduced retry attempts (2-3 instead of 4-5)
+Shorter wait durations between retries
+Circuit breaker opens after just 3 failures
+Connection Release:
+Leak detection at 15s (not 60s)
+Shorter max-lifetime (15 min)
+Cancel running futures on timeout
+Monitoring:
+Track waiting threads every 10s
+Alert when pool exhausted
+Log slow queries (>3s)
+This configuration ensures connections don't get stuck waiting and failures happen quickly rather than blocking your single thread!
+
+
+
+
+
+
+Claude is AI and can make mistakes. Please double-check responses.
+Claude

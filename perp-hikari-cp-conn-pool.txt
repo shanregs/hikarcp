@@ -1,0 +1,234 @@
+For your single-threaded gRPC client Spring Boot project, configuring a small HikariCP connection pool with retry mechanism is the right approach. Since you have a single thread handling messages sequentially, a connection pool of 2 maximum and 1 minimum is appropriate.
+​
+
+Design Recommendations
+HikariCP Configuration: For single-threaded applications, use a fixed-size pool to avoid overhead. Setting minimum-idle equal to maximum-pool-size creates a fixed pool, which HikariCP recommends for maximum performance. However, in your case with very low concurrency, using minimum-idle: 1 and maximum-pool-size: 2 provides a safety buffer while minimizing resource consumption.
+​
+
+Retry Mechanism: Implement Spring Retry with exponential backoff for database timeout scenarios. This handles transient database failures gracefully by progressively increasing wait times between retry attempts.
+​
+
+Sample application.yml Configuration
+text
+spring:
+  datasource:
+    url: jdbc:mysql://localhost:3306/your_database?useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=UTC
+    username: your_username
+    password: your_password
+    driver-class-name: com.mysql.cj.jdbc.Driver
+    
+    hikari:
+      # Connection pool sizing for single-threaded gRPC client
+      minimum-idle: 1
+      maximum-pool-size: 2
+      
+      # Connection timeout - time to wait for connection from pool (30 seconds)
+      connection-timeout: 30000
+      
+      # Idle timeout - max time connection can sit idle (10 minutes)
+      idle-timeout: 600000
+      
+      # Max lifetime - max time connection can exist (30 minutes)
+      max-lifetime: 1800000
+      
+      # Connection test query (optional, modern JDBC drivers use JDBC4 validation)
+      connection-test-query: SELECT 1
+      
+      # Pool name for identification in logs
+      pool-name: GrpcClientHikariPool
+      
+      # Auto-commit behavior
+      auto-commit: true
+      
+      # Leak detection threshold (helps identify connection leaks - 60 seconds)
+      leak-detection-threshold: 60000
+
+# Spring Retry Configuration
+  retry:
+    # Enable retry support
+    enabled: true
+
+# Logging for monitoring
+logging:
+  level:
+    com.zaxxer.hikari.HikariConfig: DEBUG
+    com.zaxxer.hikari: TRACE
+    org.springframework.retry: DEBUG
+Maven Dependencies
+xml
+<dependencies>
+    <!-- HikariCP is default in Spring Boot 2.x+ -->
+    <dependency>
+        <groupId>com.zaxxer</groupId>
+        <artifactId>HikariCP</artifactId>
+    </dependency>
+    
+    <!-- Spring Retry for exponential backoff -->
+    <dependency>
+        <groupId>org.springframework.retry</groupId>
+        <artifactId>spring-retry</artifactId>
+    </dependency>
+    
+    <!-- AOP support for @Retryable -->
+    <dependency>
+        <groupId>org.springframework.boot</groupId>
+        <artifactId>spring-boot-starter-aop</artifactId>
+    </dependency>
+    
+    <!-- MySQL Driver -->
+    <dependency>
+        <groupId>mysql</groupId>
+        <artifactId>mysql-connector-java</artifactId>
+    </dependency>
+</dependencies>
+Java Configuration
+Enable Retry Support
+java
+@SpringBootApplication
+@EnableRetry
+public class GrpcClientApplication {
+    public static void main(String[] args) {
+        SpringApplication.run(GrpcClientApplication.class, args);
+    }
+}
+Database Service with Retry Logic
+java
+@Service
+@Slf4j
+public class DatabaseService {
+    
+    @Autowired
+    private JdbcTemplate jdbcTemplate;
+    
+    /**
+     * Retry configuration with exponential backoff
+     * - maxAttempts: Total attempts (1 initial + 4 retries)
+     * - delay: Initial delay of 100ms
+     * - multiplier: Each retry doubles the delay (100ms, 200ms, 400ms, 800ms)
+     * - maxDelay: Cap at 2000ms to prevent excessive waits
+     */
+    @Retryable(
+        retryFor = {SQLException.class, QueryTimeoutException.class, 
+                    SQLTransientException.class, DataAccessException.class},
+        maxAttempts = 5,
+        backoff = @Backoff(
+            delay = 100,
+            multiplier = 2.0,
+            maxDelay = 2000
+        )
+    )
+    public void saveData(YourEntity entity) {
+        log.info("Attempting to save data: {}", entity);
+        String sql = "INSERT INTO your_table (column1, column2) VALUES (?, ?)";
+        jdbcTemplate.update(sql, entity.getValue1(), entity.getValue2());
+    }
+    
+    @Retryable(
+        retryFor = {SQLException.class, QueryTimeoutException.class, 
+                    SQLTransientException.class, DataAccessException.class},
+        maxAttempts = 5,
+        backoff = @Backoff(
+            delay = 100,
+            multiplier = 2.0,
+            maxDelay = 2000
+        )
+    )
+    public List<YourEntity> fetchData() {
+        log.info("Attempting to fetch data");
+        String sql = "SELECT column1, column2 FROM your_table";
+        return jdbcTemplate.query(sql, new YourEntityRowMapper());
+    }
+    
+    /**
+     * Recovery method called after all retry attempts fail
+     */
+    @Recover
+    public void recover(DataAccessException e, YourEntity entity) {
+        log.error("All retry attempts exhausted for saving entity: {}. Error: {}", 
+                  entity, e.getMessage());
+        // Implement fallback logic: store in queue, alert, etc.
+        throw new RuntimeException("Database operation failed after retries", e);
+    }
+    
+    @Recover
+    public List<YourEntity> recover(DataAccessException e) {
+        log.error("All retry attempts exhausted for fetching data. Error: {}", 
+                  e.getMessage());
+        return Collections.emptyList(); // Return empty list as fallback
+    }
+}
+Advanced Retry Configuration (Programmatic)
+java
+@Configuration
+public class RetryConfiguration {
+    
+    @Bean
+    public RetryTemplate databaseRetryTemplate() {
+        RetryTemplate retryTemplate = new RetryTemplate();
+        
+        // Configure retry policy
+        SimpleRetryPolicy retryPolicy = new SimpleRetryPolicy();
+        retryPolicy.setMaxAttempts(5);
+        
+        // You can also use exception-specific policies
+        Map<Class<? extends Throwable>, Boolean> retryableExceptions = new HashMap<>();
+        retryableExceptions.put(SQLException.class, true);
+        retryableExceptions.put(QueryTimeoutException.class, true);
+        retryableExceptions.put(SQLTransientException.class, true);
+        retryableExceptions.put(DataAccessException.class, true);
+        
+        SimpleRetryPolicy exceptionBasedRetryPolicy = 
+            new SimpleRetryPolicy(5, retryableExceptions);
+        retryTemplate.setRetryPolicy(exceptionBasedRetryPolicy);
+        
+        // Configure exponential backoff
+        ExponentialBackOffPolicy backOffPolicy = new ExponentialBackOffPolicy();
+        backOffPolicy.setInitialInterval(100);    // 100ms initial delay
+        backOffPolicy.setMultiplier(2.0);          // Double each time
+        backOffPolicy.setMaxInterval(2000);        // Max 2 second delay
+        retryTemplate.setBackOffPolicy(backOffPolicy);
+        
+        return retryTemplate;
+    }
+}
+Using RetryTemplate Programmatically
+java
+@Service
+@Slf4j
+public class AlternativeDatabaseService {
+    
+    @Autowired
+    private JdbcTemplate jdbcTemplate;
+    
+    @Autowired
+    private RetryTemplate databaseRetryTemplate;
+    
+    public void saveDataWithRetry(YourEntity entity) {
+        databaseRetryTemplate.execute(context -> {
+            log.info("Retry attempt: {}", context.getRetryCount());
+            String sql = "INSERT INTO your_table (column1, column2) VALUES (?, ?)";
+            jdbcTemplate.update(sql, entity.getValue1(), entity.getValue2());
+            return null;
+        }, context -> {
+            // Recovery callback
+            log.error("Failed after {} attempts", context.getRetryCount());
+            throw new RuntimeException("Database save failed after retries");
+        });
+    }
+}
+Additional Considerations
+Connection Leak Detection: The leak-detection-threshold: 60000 setting logs warnings when connections aren't returned within 60 seconds, helping identify connection leaks in your gRPC handlers.
+​
+
+Query Timeout: Consider setting query timeouts in your JdbcTemplate configuration to prevent indefinite waits:
+
+text
+spring:
+  jpa:
+    properties:
+      hibernate:
+        query:
+          timeout: 10000  # 10 seconds
+REST API Calls: For external REST API calls, implement similar retry logic using @Retryable annotation on your REST client methods. This ensures consistent error handling across your application.
+​
+
