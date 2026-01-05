@@ -1,0 +1,955 @@
+
+i have Springboot project with grpc client - it received messages  and there  it is single threaded. all actions to MS SQL db and other rest api calls it is making all in single thread. I need to configure Hikari cp connection pool in application.yml to use min 1 and max 2  in this project as the default connection pool of 10 is not wise.  I don't want to make any java file changes for connection pool parameters. I can have a connection pool monitor class to send log for every configurable sec to emit the Hikari CP conn properties.  Suggest the proper design decision for this project in terms of connection pool with retry mechanism along with exponential backs off with timeout happens in DB  in application.yml  
+
+8:54 AM
+Design Decision for Single-Threaded gRPC Client with HikariCP
+1. HikariCP Configuration in application.yml
+yaml
+spring:
+  datasource:
+    url: jdbc:sqlserver://your-server:1433;databaseName=your-db;encrypt=true;trustServerCertificate=false
+    username: ${DB_USERNAME}
+    password: ${DB_PASSWORD}
+    driver-class-name: com.microsoft.sqlserver.jdbc.SQLServerDriver
+    
+    hikari:
+      # Pool sizing - conservative for single-threaded gRPC client
+      minimum-idle: 1
+      maximum-pool-size: 2
+      
+      # Connection timeout settings
+      connection-timeout: 20000          # 20 seconds - time to wait for connection from pool
+      validation-timeout: 5000           # 5 seconds - max time for connection validation query
+      idle-timeout: 600000               # 10 minutes - max idle time before connection removed
+      max-lifetime: 1800000              # 30 minutes - max lifetime of connection in pool
+      
+      # Leak detection (helpful for debugging)
+      leak-detection-threshold: 60000    # 60 seconds - log if connection held longer
+      
+      # Connection test query for MS SQL Server
+      connection-test-query: SELECT 1
+      
+      # Pool name for monitoring
+      pool-name: GrpcClientHikariPool
+      
+      # Auto-commit behavior
+      auto-commit: false                 # Set based on your transaction needs
+      
+      # Additional MS SQL Server optimizations
+      data-source-properties:
+        loginTimeout: 15                 # SQL Server login timeout in seconds
+        socketTimeout: 30000             # Socket timeout in milliseconds
+        queryTimeout: 30                 # Query timeout in seconds
+
+# Monitoring configuration
+hikari:
+  monitoring:
+    enabled: true
+    log-interval-seconds: 30             # Log pool stats every 30 seconds
+    include-connection-details: true
+
+# Retry mechanism configuration
+resilience4j:
+  retry:
+    instances:
+      dbRetry:
+        max-attempts: 3
+        wait-duration: 1s                # Initial wait duration
+        enable-exponential-backoff: true
+        exponential-backoff-multiplier: 2
+        # Retry on specific SQL exceptions
+        retry-exceptions:
+          - java.sql.SQLTransientConnectionException
+          - java.sql.SQLTimeoutException
+          - com.microsoft.sqlserver.jdbc.SQLServerException
+        ignore-exceptions:
+          - java.sql.SQLIntegrityConstraintViolationException
+
+  circuitbreaker:
+    instances:
+      dbCircuitBreaker:
+        failure-rate-threshold: 50       # Open circuit if 50% calls fail
+        wait-duration-in-open-state: 30s # Wait before trying again
+        permitted-number-of-calls-in-half-open-state: 2
+        sliding-window-size: 10
+        minimum-number-of-calls: 5
+        
+# JPA/Hibernate settings (if using)
+  jpa:
+    properties:
+      hibernate:
+        query.timeout: 30000             # Query timeout in milliseconds
+        jdbc.batch_size: 20
+        order_inserts: true
+        order_updates: true
+2. Connection Pool Monitoring Class
+java
+import com.zaxxer.hikari.HikariDataSource;
+import com.zaxxer.hikari.HikariPoolMXBean;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
+import org.springframework.scheduling.annotation.Scheduled;
+import org.springframework.stereotype.Component;
+
+import javax.sql.DataSource;
+
+@Slf4j
+@Component
+@ConditionalOnProperty(name = "hikari.monitoring.enabled", havingValue = "true", matchIfMissing = false)
+public class HikariConnectionPoolMonitor {
+
+    private final HikariDataSource hikariDataSource;
+    
+    @Value("${hikari.monitoring.include-connection-details:true}")
+    private boolean includeConnectionDetails;
+
+    public HikariConnectionPoolMonitor(DataSource dataSource) {
+        if (dataSource instanceof HikariDataSource) {
+            this.hikariDataSource = (HikariDataSource) dataSource;
+        } else {
+            throw new IllegalStateException("DataSource is not HikariCP");
+        }
+    }
+
+    @Scheduled(fixedDelayString = "${hikari.monitoring.log-interval-seconds:30}000")
+    public void logPoolStatistics() {
+        try {
+            HikariPoolMXBean poolMXBean = hikariDataSource.getHikariPoolMXBean();
+            
+            log.info("=== HikariCP Pool Statistics ===");
+            log.info("Pool Name: {}", hikariDataSource.getPoolName());
+            log.info("Active Connections: {}", poolMXBean.getActiveConnections());
+            log.info("Idle Connections: {}", poolMXBean.getIdleConnections());
+            log.info("Total Connections: {}", poolMXBean.getTotalConnections());
+            log.info("Threads Awaiting Connection: {}", poolMXBean.getThreadsAwaitingConnection());
+            
+            if (includeConnectionDetails) {
+                log.info("Max Pool Size: {}", hikariDataSource.getMaximumPoolSize());
+                log.info("Min Idle: {}", hikariDataSource.getMinimumIdle());
+                log.info("Connection Timeout: {}ms", hikariDataSource.getConnectionTimeout());
+                log.info("Idle Timeout: {}ms", hikariDataSource.getIdleTimeout());
+                log.info("Max Lifetime: {}ms", hikariDataSource.getMaxLifetime());
+            }
+            
+            // Alert if all connections are in use
+            if (poolMXBean.getActiveConnections() >= hikariDataSource.getMaximumPoolSize()) {
+                log.warn("⚠️ CONNECTION POOL EXHAUSTED - All {} connections are active!", 
+                    hikariDataSource.getMaximumPoolSize());
+            }
+            
+            // Alert if threads are waiting
+            if (poolMXBean.getThreadsAwaitingConnection() > 0) {
+                log.warn("⚠️ {} threads waiting for database connection!", 
+                    poolMXBean.getThreadsAwaitingConnection());
+            }
+            
+        } catch (Exception e) {
+            log.error("Error logging HikariCP statistics", e);
+        }
+    }
+}
+3. Design Rationale
+Why minimum-idle: 1, maximum-pool-size: 2?
+For single-threaded gRPC client:
+
+Minimum 1: Keeps one connection warm and ready, avoiding cold-start overhead on first request
+Maximum 2: Allows one backup connection if primary is stuck/slow, preventing complete blocking
+Single-threaded context: Since gRPC processes messages sequentially, rarely needs more than 1 connection at a time
+Resource efficiency: Avoids wasting 8 idle connections (from default 10)
+Timeout Strategy
+Connection Timeout (20s): Time to wait for connection from pool - generous for single thread
+Validation Timeout (5s): Quick validation to detect stale connections
+Query Timeout (30s): Via queryTimeout property - fails fast on hung queries
+Socket Timeout (30s): Network-level timeout for SQL Server
+Retry with Exponential Backoff
+Resilience4j approach (recommended):
+
+Initial wait: 1 second
+Multiplier: 2x (waits: 1s, 2s, 4s)
+Max attempts: 3
+Only retries transient errors (connection issues, timeouts)
+Doesn't retry integrity violations
+Circuit Breaker addition: Prevents cascading failures if DB is down
+
+4. Alternative: Spring Retry (if preferred)
+yaml
+spring:
+  retry:
+    enabled: true
+    max-attempts: 3
+    backoff:
+      delay: 1000              # 1 second
+      multiplier: 2
+      max-delay: 10000         # Cap at 10 seconds
+5. Monitoring & Alerts
+The monitor class will log every 30 seconds (configurable):
+
+Active/idle/total connections
+Threads waiting for connections
+Critical alerts when pool exhausted or threads waiting
+6. Key Recommendations
+Enable leak detection: 60s threshold helps identify connection leaks
+Set auto-commit: false: Use explicit transactions for better control
+Monitor actively: Watch for "threads awaiting connection" warnings
+Test timeout scenarios: Simulate DB slowness to validate retry behavior
+Consider circuit breaker: Prevents overwhelming struggling database
+7. Dependencies Needed
+xml
+<!-- For Resilience4j retry -->
+<dependency>
+    <groupId>io.github.resilience4j</groupId>
+    <artifactId>resilience4j-spring-boot2</artifactId>
+    <version>2.1.0</version>
+</dependency>
+
+<dependency>
+    <groupId>org.springframework.boot</groupId>
+    <artifactId>spring-boot-starter-aop</artifactId>
+</dependency>
+This design gives you a lean, monitored connection pool with robust retry handling - perfect for your single-threaded gRPC client scenario.
+
+1 -  Make the monitor log  at max 2 lines. 
+2 - How to "Enable leak detection: 60s threshold helps identify connection leaks" and log which place the leak is happening and how to fix it
+3 - identify and log the stal connections if the connection is stale, what will happen to the conenction pool
+4 Why circuit breaker is needed as this is single threaded single application. Also
+
+8:58 AM
+Updated Design with Compact Monitoring and Leak Detection
+1. Compact 2-Line Monitor
+java
+import com.zaxxer.hikari.HikariDataSource;
+import com.zaxxer.hikari.HikariPoolMXBean;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
+import org.springframework.scheduling.annotation.Scheduled;
+import org.springframework.stereotype.Component;
+
+import javax.sql.DataSource;
+
+@Slf4j
+@Component
+@ConditionalOnProperty(name = "hikari.monitoring.enabled", havingValue = "true")
+public class HikariConnectionPoolMonitor {
+
+    private final HikariDataSource hikariDataSource;
+
+    public HikariConnectionPoolMonitor(DataSource dataSource) {
+        if (dataSource instanceof HikariDataSource) {
+            this.hikariDataSource = (HikariDataSource) dataSource;
+        } else {
+            throw new IllegalStateException("DataSource is not HikariCP");
+        }
+    }
+
+    @Scheduled(fixedDelayString = "${hikari.monitoring.log-interval-seconds:30}000")
+    public void logPoolStatistics() {
+        try {
+            HikariPoolMXBean pool = hikariDataSource.getHikariPoolMXBean();
+            
+            // Line 1: Core metrics
+            log.info("HikariCP[{}] Active:{}/{} Idle:{} Waiting:{}", 
+                hikariDataSource.getPoolName(),
+                pool.getActiveConnections(), 
+                hikariDataSource.getMaximumPoolSize(),
+                pool.getIdleConnections(),
+                pool.getThreadsAwaitingConnection());
+            
+            // Line 2: Only if there are issues
+            if (pool.getActiveConnections() >= hikariDataSource.getMaximumPoolSize() 
+                || pool.getThreadsAwaitingConnection() > 0) {
+                log.warn("⚠️ HikariCP ALERT: Pool exhausted or threads waiting - possible connection leak or slow queries");
+            }
+            
+        } catch (Exception e) {
+            log.error("HikariCP monitor error: {}", e.getMessage());
+        }
+    }
+}
+```
+
+**Output example:**
+```
+INFO  HikariCP[GrpcClientHikariPool] Active:1/2 Idle:1 Waiting:0
+2. Connection Leak Detection - Configuration & Logging
+application.yml
+yaml
+spring:
+  datasource:
+    hikari:
+      minimum-idle: 1
+      maximum-pool-size: 2
+      connection-timeout: 20000
+      validation-timeout: 5000
+      idle-timeout: 600000
+      max-lifetime: 1800000
+      
+      # LEAK DETECTION - Logs stack trace where connection was borrowed
+      leak-detection-threshold: 60000    # 60 seconds (60000ms)
+      
+      pool-name: GrpcClientHikariPool
+      auto-commit: false
+      
+      # Register MBeans for JMX monitoring
+      register-mbeans: true
+      
+      data-source-properties:
+        loginTimeout: 15
+        socketTimeout: 30000
+        queryTimeout: 30
+```
+
+### What Happens with Leak Detection
+
+**When enabled with `leak-detection-threshold: 60000`:**
+
+1. **HikariCP tracks** every connection borrowed from the pool
+2. **If connection held > 60 seconds**, HikariCP automatically logs:
+   - Stack trace showing **where** the connection was obtained
+   - How long it's been held
+   - Thread information
+
+**Example leak detection log:**
+```
+WARN  com.zaxxer.hikari.pool.ProxyLeakTask - Connection leak detection triggered for 
+      HikariCP[GrpcClientHikariPool] on thread grpc-default-executor-0, 
+      stack trace follows
+
+java.lang.Exception: Apparent connection leak detected
+    at com.zaxxer.hikari.HikariDataSource.getConnection(HikariDataSource.java:100)
+    at com.yourapp.service.OrderService.processOrder(OrderService.java:45)  // <-- THE LEAK SOURCE
+    at com.yourapp.grpc.OrderGrpcService.handleRequest(OrderGrpcService.java:78)
+    at io.grpc.stub.ServerCalls$UnaryServerCallHandler.invoke(ServerCalls.java:156)
+    ...
+How to Fix Connection Leaks
+Common causes:
+
+java
+// ❌ BAD - Connection never returned to pool
+public void badExample() {
+    Connection conn = dataSource.getConnection();
+    PreparedStatement stmt = conn.prepareStatement("SELECT * FROM orders");
+    ResultSet rs = stmt.executeQuery();
+    // Exception here = connection never closed!
+    processResults(rs);
+}
+
+// ✅ GOOD - Try-with-resources ensures closure
+public void goodExample() {
+    try (Connection conn = dataSource.getConnection();
+         PreparedStatement stmt = conn.prepareStatement("SELECT * FROM orders");
+         ResultSet rs = stmt.executeQuery()) {
+        
+        processResults(rs);
+        
+    } catch (SQLException e) {
+        log.error("Database error", e);
+    }
+    // Connection automatically returned to pool
+}
+
+// ✅ EVEN BETTER - Use Spring JdbcTemplate/JPA (handles connections automatically)
+@Autowired
+private JdbcTemplate jdbcTemplate;
+
+public void bestExample() {
+    jdbcTemplate.query("SELECT * FROM orders", rs -> {
+        processResults(rs);
+    });
+    // Spring manages connection lifecycle
+}
+Fix checklist:
+
+Use try-with-resources for manual JDBC
+Always close connections in finally block if not using try-with-resources
+Prefer Spring's JdbcTemplate or JPA repositories (they manage connections)
+Never store connections in instance variables
+Avoid long-running transactions
+3. Stale Connection Detection & Handling
+Updated application.yml
+yaml
+spring:
+  datasource:
+    hikari:
+      minimum-idle: 1
+      maximum-pool-size: 2
+      connection-timeout: 20000
+      
+      # STALE CONNECTION DETECTION
+      validation-timeout: 5000           # Max time for validation query
+      connection-test-query: SELECT 1    # Fast validation query
+      
+      # Connection lifecycle management
+      idle-timeout: 600000               # 10 min - evict idle connections
+      max-lifetime: 1800000              # 30 min - max connection age
+      keepalive-time: 300000             # 5 min - test idle connections
+      
+      leak-detection-threshold: 60000
+      pool-name: GrpcClientHikariPool
+      
+      data-source-properties:
+        loginTimeout: 15
+        socketTimeout: 30000             # Detect network issues
+```
+
+### What Happens with Stale Connections
+
+**HikariCP's automatic handling:**
+
+1. **`keepalive-time: 300000`** (5 minutes)
+   - Every 5 minutes, HikariCP tests idle connections with `SELECT 1`
+   - If validation fails → connection is **discarded** and removed from pool
+   - New connection created if needed to maintain `minimum-idle`
+
+2. **`max-lifetime: 1800000`** (30 minutes)
+   - Any connection older than 30 minutes is **automatically closed**
+   - Prevents long-lived connections from going stale
+   - Even if connection is healthy, it's refreshed
+
+3. **`validation-timeout: 5000`** (5 seconds)
+   - If `SELECT 1` takes > 5 seconds → connection considered dead
+   - Connection discarded immediately
+
+**What you'll see in logs:**
+```
+DEBUG com.zaxxer.hikari.pool.PoolBase - GrpcClientHikariPool - Failed to validate connection 
+      com.microsoft.sqlserver.jdbc.SQLServerConnection@7a46a697 (Connection is closed)
+DEBUG com.zaxxer.hikari.pool.HikariPool - GrpcClientHikariPool - Closing connection 
+      com.microsoft.sqlserver.jdbc.SQLServerConnection@7a46a697
+DEBUG com.zaxxer.hikari.pool.HikariPool - GrpcClientHikariPool - Added connection 
+      com.microsoft.sqlserver.jdbc.SQLServerConnection@2b8a7a3d
+Enhanced Monitor to Track Stale Connection Events
+java
+@Slf4j
+@Component
+@ConditionalOnProperty(name = "hikari.monitoring.enabled", havingValue = "true")
+public class HikariConnectionPoolMonitor {
+
+    private final HikariDataSource hikariDataSource;
+    private int previousTotalConnections = 0;
+
+    public HikariConnectionPoolMonitor(DataSource dataSource) {
+        if (dataSource instanceof HikariDataSource) {
+            this.hikariDataSource = (HikariDataSource) dataSource;
+        } else {
+            throw new IllegalStateException("DataSource is not HikariCP");
+        }
+    }
+
+    @Scheduled(fixedDelayString = "${hikari.monitoring.log-interval-seconds:30}000")
+    public void logPoolStatistics() {
+        try {
+            HikariPoolMXBean pool = hikariDataSource.getHikariPoolMXBean();
+            int currentTotal = pool.getTotalConnections();
+            
+            // Line 1: Core metrics with stale connection indicator
+            String staleIndicator = (currentTotal < previousTotalConnections) ? " [REFRESHED]" : "";
+            log.info("HikariCP[{}] Active:{}/{} Idle:{} Waiting:{}{}",
+                hikariDataSource.getPoolName(),
+                pool.getActiveConnections(),
+                hikariDataSource.getMaximumPoolSize(),
+                pool.getIdleConnections(),
+                pool.getThreadsAwaitingConnection(),
+                staleIndicator);
+            
+            // Line 2: Alerts
+            if (pool.getActiveConnections() >= hikariDataSource.getMaximumPoolSize()) {
+                log.warn("⚠️ Pool exhausted - check for leaks or slow queries");
+            } else if (pool.getThreadsAwaitingConnection() > 0) {
+                log.warn("⚠️ {} threads waiting - possible connection contention", 
+                    pool.getThreadsAwaitingConnection());
+            }
+            
+            previousTotalConnections = currentTotal;
+            
+        } catch (Exception e) {
+            log.error("HikariCP monitor error: {}", e.getMessage());
+        }
+    }
+}
+```
+
+---
+
+## 4. Why Circuit Breaker is NOT Needed (Single-Threaded Case)
+
+### You're RIGHT - Circuit Breaker is Overkill Here
+
+**Remove circuit breaker configuration** - here's why:
+
+### Circuit Breaker Purpose
+- **Prevents cascading failures** in distributed systems
+- Protects **multiple concurrent threads** from overwhelming a failing service
+- Useful when you have **high concurrency** hitting the same resource
+
+### Your Single-Threaded gRPC Scenario
+```
+gRPC Message → Single Thread → DB Call → Wait for Response
+Why circuit breaker adds no value:
+
+No concurrent load - Only one thread, one request at a time
+No cascading failures - No other threads to protect
+No thread exhaustion - Can't exhaust threads when you only have one
+Retry is sufficient - Handles transient failures adequately
+Simplified Configuration (Without Circuit Breaker)
+yaml
+spring:
+  datasource:
+    url: jdbc:sqlserver://your-server:1433;databaseName=your-db
+    username: ${DB_USERNAME}
+    password: ${DB_PASSWORD}
+    driver-class-name: com.microsoft.sqlserver.jdbc.SQLServerDriver
+    
+    hikari:
+      minimum-idle: 1
+      maximum-pool-size: 2
+      connection-timeout: 20000
+      validation-timeout: 5000
+      idle-timeout: 600000
+      max-lifetime: 1800000
+      keepalive-time: 300000             # Test idle connections every 5 min
+      leak-detection-threshold: 60000
+      connection-test-query: SELECT 1
+      pool-name: GrpcClientHikariPool
+      auto-commit: false
+      register-mbeans: true
+      
+      data-source-properties:
+        loginTimeout: 15
+        socketTimeout: 30000
+        queryTimeout: 30
+
+# ONLY Retry - No Circuit Breaker needed
+resilience4j:
+  retry:
+    instances:
+      dbRetry:
+        max-attempts: 3
+        wait-duration: 1s
+        enable-exponential-backoff: true
+        exponential-backoff-multiplier: 2
+        retry-exceptions:
+          - java.sql.SQLTransientConnectionException
+          - java.sql.SQLTimeoutException
+          - com.microsoft.sqlserver.jdbc.SQLServerException
+        ignore-exceptions:
+          - java.sql.SQLIntegrityConstraintViolationException
+
+hikari:
+  monitoring:
+    enabled: true
+    log-interval-seconds: 30
+```
+
+---
+
+## Summary Table
+
+| Feature | Configuration | What Happens | How to Fix |
+|---------|--------------|--------------|------------|
+| **Leak Detection** | `leak-detection-threshold: 60000` | Logs stack trace after 60s | Use try-with-resources, check logs for caller |
+| **Stale Connections** | `keepalive-time: 300000` | Tested every 5 min, discarded if dead | Auto-handled by HikariCP |
+| **Connection Refresh** | `max-lifetime: 1800000` | Closed after 30 min regardless | Auto-handled by HikariCP |
+| **Circuit Breaker** | ~~Not needed~~ | N/A for single-threaded | Removed - use retry only |
+
+**Your monitoring will show:**
+```
+INFO  HikariCP[GrpcClientHikariPool] Active:1/2 Idle:1 Waiting:0
+INFO  HikariCP[GrpcClientHikariPool] Active:1/2 Idle:0 Waiting:0 [REFRESHED]
+The [REFRESHED] indicator shows when stale connections were replaced.
+
+I use JDBCTemplate with qualifier Datasource  - no manual connection pool handling.
+
+2:32 PM
+Simplified Design for JdbcTemplate with Qualified DataSource
+Since you're using JdbcTemplate with qualified DataSource, you don't need manual connection handling - Spring manages everything. Here's the optimized configuration:
+
+1. Complete application.yml Configuration
+yaml
+spring:
+  datasource:
+    url: jdbc:sqlserver://your-server:1433;databaseName=your-db;encrypt=true;trustServerCertificate=false
+    username: ${DB_USERNAME}
+    password: ${DB_PASSWORD}
+    driver-class-name: com.microsoft.sqlserver.jdbc.SQLServerDriver
+    
+    hikari:
+      # Pool sizing for single-threaded gRPC
+      minimum-idle: 1
+      maximum-pool-size: 2
+      
+      # Timeouts
+      connection-timeout: 20000          # 20s - wait for connection from pool
+      validation-timeout: 5000           # 5s - validation query timeout
+      idle-timeout: 600000               # 10 min - remove idle connections
+      max-lifetime: 1800000              # 30 min - max connection age
+      keepalive-time: 300000             # 5 min - test idle connections
+      
+      # Leak detection - logs stack trace if connection held > 60s
+      leak-detection-threshold: 60000    # Will show JdbcTemplate caller in stack
+      
+      # Connection validation
+      connection-test-query: SELECT 1
+      
+      # Monitoring
+      pool-name: GrpcClientHikariPool
+      register-mbeans: true              # Enable JMX monitoring
+      
+      # Transaction management
+      auto-commit: false                 # Spring manages transactions
+      
+      # MS SQL Server specific
+      data-source-properties:
+        loginTimeout: 15                 # SQL Server login timeout
+        socketTimeout: 30000             # Network timeout
+        queryTimeout: 30                 # Query execution timeout
+
+# Monitoring configuration
+hikari:
+  monitoring:
+    enabled: true
+    log-interval-seconds: 30
+
+# Retry with exponential backoff
+resilience4j:
+  retry:
+    instances:
+      dbRetry:
+        max-attempts: 3
+        wait-duration: 1s
+        enable-exponential-backoff: true
+        exponential-backoff-multiplier: 2  # Wait: 1s, 2s, 4s
+        retry-exceptions:
+          - java.sql.SQLTransientConnectionException
+          - java.sql.SQLTimeoutException
+          - com.microsoft.sqlserver.jdbc.SQLServerException
+          - org.springframework.dao.TransientDataAccessResourceException
+          - org.springframework.dao.RecoverableDataAccessException
+        ignore-exceptions:
+          - org.springframework.dao.DataIntegrityViolationException
+          - java.sql.SQLIntegrityConstraintViolationException
+2. Compact 2-Line Monitor (Max)
+java
+package com.yourapp.monitoring;
+
+import com.zaxxer.hikari.HikariDataSource;
+import com.zaxxer.hikari.HikariPoolMXBean;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Qualifier;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
+import org.springframework.scheduling.annotation.Scheduled;
+import org.springframework.stereotype.Component;
+
+import javax.sql.DataSource;
+
+@Slf4j
+@Component
+@ConditionalOnProperty(name = "hikari.monitoring.enabled", havingValue = "true")
+public class HikariConnectionPoolMonitor {
+
+    private final HikariDataSource hikariDataSource;
+    private int previousTotalConnections = 0;
+
+    // If you have multiple datasources, use @Qualifier
+    public HikariConnectionPoolMonitor(@Qualifier("dataSource") DataSource dataSource) {
+        if (dataSource instanceof HikariDataSource) {
+            this.hikariDataSource = (HikariDataSource) dataSource;
+        } else {
+            throw new IllegalStateException("DataSource is not HikariCP");
+        }
+    }
+
+    @Scheduled(fixedDelayString = "${hikari.monitoring.log-interval-seconds:30}000")
+    public void logPoolStatistics() {
+        try {
+            HikariPoolMXBean pool = hikariDataSource.getHikariPoolMXBean();
+            int currentTotal = pool.getTotalConnections();
+            
+            // Detect connection refresh (stale connection replaced)
+            String refreshIndicator = (currentTotal < previousTotalConnections) ? " [CONN_REFRESHED]" : "";
+            
+            // Line 1: Always log - compact format
+            log.info("HikariCP[{}] Active:{}/{} Idle:{} Waiting:{}{}",
+                hikariDataSource.getPoolName(),
+                pool.getActiveConnections(),
+                hikariDataSource.getMaximumPoolSize(),
+                pool.getIdleConnections(),
+                pool.getThreadsAwaitingConnection(),
+                refreshIndicator);
+            
+            // Line 2: Only when there's an issue
+            if (pool.getActiveConnections() >= hikariDataSource.getMaximumPoolSize()) {
+                log.warn("⚠️ Pool exhausted - all {} connections active (check for leaks or slow queries)", 
+                    hikariDataSource.getMaximumPoolSize());
+            } else if (pool.getThreadsAwaitingConnection() > 0) {
+                log.warn("⚠️ {} threads waiting for connection (possible contention)", 
+                    pool.getThreadsAwaitingConnection());
+            }
+            
+            previousTotalConnections = currentTotal;
+            
+        } catch (Exception e) {
+            log.error("HikariCP monitoring failed: {}", e.getMessage());
+        }
+    }
+}
+```
+
+**Sample Output:**
+```
+INFO  HikariCP[GrpcClientHikariPool] Active:1/2 Idle:1 Waiting:0
+INFO  HikariCP[GrpcClientHikariPool] Active:1/2 Idle:0 Waiting:0 [CONN_REFRESHED]
+WARN  ⚠️ Pool exhausted - all 2 connections active (check for leaks or slow queries)
+```
+
+---
+
+## 3. How Leak Detection Works with JdbcTemplate
+
+### What Gets Logged When Leak Detected
+
+**HikariCP automatically logs stack trace showing WHERE in your code the connection was borrowed:**
+```
+WARN  com.zaxxer.hikari.pool.ProxyLeakTask - Connection leak detection triggered for 
+      HikariCP[GrpcClientHikariPool] on thread grpc-default-executor-0, 
+      stack trace follows
+
+java.lang.Exception: Apparent connection leak detected
+    at com.zaxxer.hikari.HikariDataSource.getConnection(HikariDataSource.java:100)
+    at org.springframework.jdbc.datasource.DataSourceUtils.fetchConnection(DataSourceUtils.java:159)
+    at org.springframework.jdbc.core.JdbcTemplate.execute(JdbcTemplate.java:650)
+    at org.springframework.jdbc.core.JdbcTemplate.query(JdbcTemplate.java:713)
+    at com.yourapp.repository.OrderRepository.findActiveOrders(OrderRepository.java:45)  // <-- LEAK SOURCE
+    at com.yourapp.service.OrderService.processOrders(OrderService.java:78)
+    at com.yourapp.grpc.OrderGrpcServiceImpl.handleOrderRequest(OrderGrpcServiceImpl.java:92)
+    ...
+Common Leak Causes with JdbcTemplate (Rare but Possible)
+java
+// ❌ BAD - Manual transaction without proper cleanup
+@Service
+public class OrderService {
+    
+    @Autowired
+    @Qualifier("dataSource")
+    private DataSource dataSource;
+    
+    public void badExample() {
+        Connection conn = null;
+        try {
+            conn = dataSource.getConnection();  // Manual connection!
+            conn.setAutoCommit(false);
+            // ... manual JDBC work ...
+            conn.commit();
+        } catch (SQLException e) {
+            // Exception here = connection never closed!
+            log.error("Error", e);
+        }
+        // Missing finally block - LEAK!
+    }
+}
+
+// ✅ GOOD - JdbcTemplate handles everything
+@Service
+public class OrderService {
+    
+    @Autowired
+    private JdbcTemplate jdbcTemplate;
+    
+    @Transactional  // Spring manages transaction & connection
+    public void goodExample() {
+        jdbcTemplate.update("UPDATE orders SET status = ? WHERE id = ?", "PROCESSED", 123);
+        jdbcTemplate.query("SELECT * FROM orders WHERE status = ?", 
+            rs -> processRow(rs), "ACTIVE");
+    }
+    // Connection automatically returned to pool
+}
+
+// ✅ ALSO GOOD - Manual transaction with proper try-finally
+@Service
+public class OrderService {
+    
+    @Autowired
+    @Qualifier("dataSource")
+    private DataSource dataSource;
+    
+    public void acceptableExample() {
+        Connection conn = null;
+        try {
+            conn = dataSource.getConnection();
+            conn.setAutoCommit(false);
+            // ... work ...
+            conn.commit();
+        } catch (SQLException e) {
+            if (conn != null) {
+                try { conn.rollback(); } catch (SQLException ex) { }
+            }
+            throw new RuntimeException(e);
+        } finally {
+            if (conn != null) {
+                try { conn.close(); } catch (SQLException e) { }  // ALWAYS close
+            }
+        }
+    }
+}
+Since You Use JdbcTemplate - Leaks Are Unlikely
+JdbcTemplate automatically:
+
+Obtains connection from pool
+Executes query
+Closes resources (ResultSet, Statement, Connection)
+Returns connection to pool
+You'll only see leaks if:
+
+Manually getting connections from DataSource without closing
+Using @Transactional incorrectly (extremely rare)
+Custom RowMapper or ResultSetExtractor holding references
+4. Stale Connection Handling - Automatic
+What Happens Automatically
+yaml
+keepalive-time: 300000  # Every 5 minutes
+```
+
+**HikariCP background thread:**
+1. Every 5 minutes, tests idle connections with `SELECT 1`
+2. If connection fails validation → **discarded**
+3. New connection created to maintain `minimum-idle: 1`
+
+**You'll see in DEBUG logs:**
+```
+DEBUG com.zaxxer.hikari.pool.PoolBase - GrpcClientHikariPool - Failed to validate connection
+DEBUG com.zaxxer.hikari.pool.HikariPool - GrpcClientHikariPool - Closing connection
+DEBUG com.zaxxer.hikari.pool.HikariPool - GrpcClientHikariPool - Added connection
+```
+
+**Your monitor shows:**
+```
+INFO  HikariCP[GrpcClientHikariPool] Active:1/2 Idle:1 Waiting:0 [CONN_REFRESHED]
+```
+
+### Connection Lifecycle
+```
+0 min    ───> Connection created
+5 min    ───> Keepalive check (SELECT 1) - passes
+10 min   ───> Keepalive check - passes
+...
+30 min   ───> max-lifetime reached - connection closed & replaced
+          OR
+Network  ───> Keepalive check fails - connection discarded & replaced immediately
+issue
+```
+
+---
+
+## 5. Why Circuit Breaker NOT Needed - Final Confirmation
+```
+Single gRPC Thread Flow:
+┌─────────────────────────────────────────────────────┐
+│ gRPC Request → Single Thread → JdbcTemplate → DB    │
+│      ↓            (blocked)          ↓               │
+│   Response ← waits for result ← waits for result    │
+└─────────────────────────────────────────────────────┘
+Circuit breaker prevents:
+
+✗ Thread pool exhaustion (you have 1 thread)
+✗ Cascading failures (no concurrent requests)
+✗ Resource contention (no competition)
+Retry handles your needs:
+
+✓ Transient network failures
+✓ Temporary DB unavailability
+✓ Connection timeouts
+Remove these dependencies:
+
+xml
+<!-- DON'T NEED -->
+<!--
+<dependency>
+    <groupId>io.github.resilience4j</groupId>
+    <artifactId>resilience4j-circuitbreaker</artifactId>
+</dependency>
+-->
+Keep only:
+
+xml
+<dependency>
+    <groupId>io.github.resilience4j</groupId>
+    <artifactId>resilience4j-retry</artifactId>
+    <version>2.1.0</version>
+</dependency>
+
+<dependency>
+    <groupId>org.springframework.boot</groupId>
+    <artifactId>spring-boot-starter-aop</artifactId>
+</dependency>
+6. Apply Retry to Your Repository/Service
+java
+package com.yourapp.repository;
+
+import io.github.resilience4j.retry.annotation.Retry;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.stereotype.Repository;
+
+@Slf4j
+@Repository
+public class OrderRepository {
+
+    @Autowired
+    private JdbcTemplate jdbcTemplate;
+
+    @Retry(name = "dbRetry", fallbackMethod = "findOrdersFallback")
+    public List<Order> findActiveOrders() {
+        log.debug("Executing findActiveOrders query");
+        return jdbcTemplate.query(
+            "SELECT * FROM orders WHERE status = ?",
+            (rs, rowNum) -> Order.builder()
+                .id(rs.getLong("id"))
+                .status(rs.getString("status"))
+                .build(),
+            "ACTIVE"
+        );
+    }
+
+    // Optional fallback method
+    private List<Order> findOrdersFallback(Exception e) {
+        log.error("All retry attempts failed for findActiveOrders", e);
+        return Collections.emptyList();  // Or throw custom exception
+    }
+}
+```
+
+**With exponential backoff, this will:**
+1. Try → Fails (network timeout)
+2. Wait 1s → Retry → Fails
+3. Wait 2s → Retry → Fails
+4. Wait 4s → Retry → Success ✓
+
+---
+
+## Summary - Your Optimal Configuration
+
+| Feature | Setting | Why |
+|---------|---------|-----|
+| **Pool Size** | min:1, max:2 | Single thread needs 1, backup for slow queries |
+| **Leak Detection** | 60s threshold | Logs stack trace if JdbcTemplate holds connection |
+| **Stale Detection** | 5min keepalive | Auto-tests & replaces dead connections |
+| **Connection Refresh** | 30min max-lifetime | Forces periodic renewal |
+| **Retry** | 3 attempts, exp backoff | Handles transient failures |
+| **Circuit Breaker** | ❌ Not included | Unnecessary for single thread |
+| **Monitoring** | 2 lines max, 30s interval | Compact alerting |
+
+**Expected log output:**
+```
+INFO  HikariCP[GrpcClientHikariPool] Active:1/2 Idle:1 Waiting:0
+INFO  HikariCP[GrpcClientHikariPool] Active:1/2 Idle:1 Waiting:0
+INFO  HikariCP[GrpcClientHikariPool] Active:1/2 Idle:0 Waiting:0 [CONN_REFRESHED]
+Clean, simple, and perfect for your single-threaded gRPC with JdbcTemplate architecture!
+
+
+
+
+
+
+Claude is AI and can make mistakes. Please double-check responses.
